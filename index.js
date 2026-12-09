@@ -10,10 +10,8 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import { MongoClient } from "mongodb";
 import nodemailer from "nodemailer";
+import express from "express";
 import pino from "pino";
-import fs from "fs";
-import path from "path";
-import http from "http";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -21,15 +19,20 @@ dotenv.config();
 const logger = pino({ level: "silent" });
 
 const MONGODB_URI = process.env.MONGODB_URI;
-const NUMBERS_FILE = path.resolve("numbers.json");
 const MAX_PAIRING_RETRIES = 3;
+const PAIRING_CODE_TIMEOUT_MS = 30000;
+
+// Simple username/password that protects the admin page (adding/removing numbers).
+// If these are not set, the admin page is open to anyone who has the URL.
+const ADMIN_USER = process.env.ADMIN_USER;
+const ADMIN_PASS = process.env.ADMIN_PASS;
 
 // Email settings (used to send the collected messages)
 const SMTP_HOST = process.env.SMTP_HOST;
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
 const SMTP_USER = process.env.SMTP_USER;
 const SMTP_PASS = process.env.SMTP_PASS;
-const EMAIL_TO = process.env.EMAIL_TO; // optional fallback if a number has no email in numbers.json
+const EMAIL_TO = process.env.EMAIL_TO; // optional fallback if a number has no email set
 const EMAIL_FROM = process.env.EMAIL_FROM || SMTP_USER;
 const EMAIL_INTERVAL_MINUTES = Number(process.env.EMAIL_INTERVAL_MINUTES || 15);
 
@@ -55,10 +58,12 @@ const transporter = emailEnabled
 const activeSockets = new Map(); // number -> socket
 const reconnectAttempts = new Map();
 const pairingAttempts = new Map();
+const pairingWaiters = new Map(); // number -> { resolve, reject } (used by the "Add number" form)
 const numberToEmail = new Map(); // number -> the email address that number's messages go to
 const messageLog = []; // messages waiting to be emailed, cleared on every flush
 
-let authCol; // MongoDB collection where all sessions are stored
+let authCol; // MongoDB collection where WhatsApp session data is stored
+let numbersCol; // MongoDB collection of numbers added through the admin page
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -141,45 +146,44 @@ const isRegistered = async (number) => {
 };
 
 /* ------------------------------------------------------------------ */
+/*  Numbers list (who the bot is connected as) — stored in MongoDB,    */
+/*  managed from the admin web page instead of a file or env variable  */
+/* ------------------------------------------------------------------ */
+const listNumbers = () => numbersCol.find({}).sort({ addedAt: 1 }).toArray();
 
-// Reads the numbers (and each one's email) from numbers.json
-// Format: { "numbers": [ { "number": "0771234567", "email": "a@x.com" }, ... ] }
-const loadNumbers = () => {
-    let raw;
-    try {
-        raw = JSON.parse(fs.readFileSync(NUMBERS_FILE, "utf8"));
-    } catch (err) {
-        console.error("❌ Could not read numbers.json:", err.message);
-        return [];
-    }
+const addNumberToDb = (number, email) =>
+    numbersCol.updateOne(
+        { _id: number },
+        { $set: { number, email: email || null }, $setOnInsert: { addedAt: new Date() } },
+        { upsert: true }
+    );
 
-    const list = Array.isArray(raw) ? raw : raw.numbers;
-    if (!Array.isArray(list)) {
-        console.error(
-            '❌ numbers.json has the wrong format. Expected {"numbers": [{"number":"94771234567","email":"a@x.com"}]}'
-        );
-        return [];
-    }
+const removeNumberFromDb = (number) => numbersCol.deleteOne({ _id: number });
 
-    const result = [];
-    const seen = new Set();
+// Resolves once the pairing code for this number is ready, or rejects on failure/timeout.
+// This lets the "Add number" page show the code directly, instead of having to check the logs.
+const waitForPairingCode = (number) =>
+    new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            pairingWaiters.delete(number);
+            reject(new Error("Timed out waiting for a pairing code. Check the server logs."));
+        }, PAIRING_CODE_TIMEOUT_MS);
 
-    for (const item of list) {
-        // Also support a plain string like "0771234567" (no email, falls back to EMAIL_TO)
-        const rawNumber = typeof item === "string" ? item : item?.number;
-        const email = typeof item === "string" ? null : item?.email || null;
+        pairingWaiters.set(number, {
+            resolve: (code) => {
+                clearTimeout(timer);
+                pairingWaiters.delete(number);
+                resolve(code);
+            },
+            reject: (err) => {
+                clearTimeout(timer);
+                pairingWaiters.delete(number);
+                reject(err);
+            }
+        });
+    });
 
-        try {
-            const number = formatPhoneNumber(rawNumber);
-            if (seen.has(number)) continue;
-            seen.add(number);
-            result.push({ number, email });
-        } catch {
-            console.warn(`⚠️ Skipping invalid entry: ${JSON.stringify(item)}`);
-        }
-    }
-    return result;
-};
+/* ------------------------------------------------------------------ */
 
 const startBot = async (number, { pairing = false } = {}) => {
     const { state, saveCreds } = await useMongoAuthState(number);
@@ -220,8 +224,10 @@ const startBot = async (number, { pairing = false } = {}) => {
                 console.log(`🔑 PAIRING CODE (${number}): ${beautiCode}`);
                 console.log("   WhatsApp → Linked Devices → Link with phone number");
                 console.log("==============================================\n");
+                pairingWaiters.get(number)?.resolve(beautiCode);
             } catch (err) {
                 console.error(`❌ Pairing code error (${number}):`, err.message);
+                pairingWaiters.get(number)?.reject(err);
                 pairingRequested = false;
             }
         }
@@ -241,7 +247,7 @@ const startBot = async (number, { pairing = false } = {}) => {
 
             // The user logged out from WhatsApp
             if (statusCode === DisconnectReason.loggedOut) {
-                console.log(`🗑️ ${number} logged out. Session deleted. Restart the service to pair this number again.`);
+                console.log(`🗑️ ${number} logged out. Session deleted. Add this number again from the admin page to re-pair it.`);
                 await clearSession(number);
                 return;
             }
@@ -254,8 +260,9 @@ const startBot = async (number, { pairing = false } = {}) => {
                 await clearSession(number);
 
                 if (attempts > MAX_PAIRING_RETRIES) {
-                    console.log(`⛔ ${number} pairing failed. Restart the service to try again.`);
+                    console.log(`⛔ ${number} pairing failed. Try adding this number again from the admin page.`);
                     pairingAttempts.delete(number);
+                    pairingWaiters.get(number)?.reject(new Error("Pairing failed after multiple attempts."));
                     return;
                 }
 
@@ -376,7 +383,7 @@ const flushMessageLog = async () => {
         const to = numberToEmail.get(botNumber) || EMAIL_TO; // fall back to EMAIL_TO if this number has no email set
 
         if (!to) {
-            console.error(`❌ ${botNumber}: no email address found (not in numbers.json or EMAIL_TO). Skipping ${botRows.length} messages.`);
+            console.error(`❌ ${botNumber}: no email address found. Skipping ${botRows.length} messages.`);
             continue;
         }
 
@@ -400,42 +407,193 @@ const flushMessageLog = async () => {
 const escapeHtml = (str) =>
     String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-// Render needs a web service to have an open port
-// (use a free service like UptimeRobot to ping this URL every few minutes so the free plan doesn't sleep)
-const startHealthServer = () => {
-    const port = process.env.PORT || 3000;
-    http
-        .createServer((req, res) => {
-            const connected = [...activeSockets.values()].filter((s) => s.user).length;
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ status: "ok", total: activeSockets.size, connected }));
+/* ------------------------------------------------------------------ */
+/*  Admin web page: add/remove numbers, see their status and get the   */
+/*  pairing code directly on the page instead of checking the logs.    */
+/* ------------------------------------------------------------------ */
+
+const renderPage = ({ rows, message, error }) => {
+    const numberRows = rows
+        .map((r) => {
+            const sock = activeSockets.get(r.number);
+            const status = !sock ? "Stopped" : sock.user ? "Connected" : "Pairing / Connecting";
+            return `
+        <tr>
+            <td>${r.number}</td>
+            <td>${escapeHtml(r.email || "-")}</td>
+            <td>${status}</td>
+            <td>
+                <form method="POST" action="/numbers/${r.number}/delete" onsubmit="return confirm('Remove ${r.number}? This logs it out.');">
+                    <button type="submit">Remove</button>
+                </form>
+            </td>
+        </tr>`;
         })
-        .listen(port, () => console.log(`🌐 Health server running on port ${port}`));
+        .join("");
+
+    return `<!doctype html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <title>WhatsApp Bot Admin</title>
+    <style>
+        body { font-family: sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+        table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+        td, th { border: 1px solid #ccc; padding: 8px; text-align: left; }
+        input { padding: 6px; margin-right: 8px; }
+        .banner-ok { background: #e6ffed; border: 1px solid #2da44e; padding: 10px; border-radius: 6px; }
+        .banner-err { background: #ffebe9; border: 1px solid #d1242f; padding: 10px; border-radius: 6px; }
+    </style>
+</head>
+<body>
+    <h2>WhatsApp Bot Admin</h2>
+
+    ${message ? `<div class="banner-ok">${message}</div>` : ""}
+    ${error ? `<div class="banner-err">${escapeHtml(error)}</div>` : ""}
+
+    <h3>Add a number</h3>
+    <form method="POST" action="/numbers">
+        <input type="text" name="number" placeholder="Phone number (e.g. 0771234567)" required />
+        <input type="email" name="email" placeholder="Email for this number's messages" />
+        <button type="submit">Add &amp; Pair</button>
+    </form>
+
+    <h3>Numbers</h3>
+    <table>
+        <tr><th>Number</th><th>Email</th><th>Status</th><th></th></tr>
+        ${numberRows || `<tr><td colspan="4">No numbers added yet.</td></tr>`}
+    </table>
+</body>
+</html>`;
+};
+
+const requireAdminAuth = (req, res, next) => {
+    if (!ADMIN_USER || !ADMIN_PASS) return next(); // no password set, nothing to check
+
+    const header = req.headers.authorization || "";
+    const [scheme, encoded] = header.split(" ");
+
+    if (scheme === "Basic" && encoded) {
+        const [user, pass] = Buffer.from(encoded, "base64").toString().split(":");
+        if (user === ADMIN_USER && pass === ADMIN_PASS) return next();
+    }
+
+    res.set("WWW-Authenticate", 'Basic realm="WhatsApp Bot Admin"');
+    res.status(401).send("Authentication required.");
+};
+
+const startServer = () => {
+    if (!ADMIN_USER || !ADMIN_PASS) {
+        console.warn("⚠️ ADMIN_USER/ADMIN_PASS are not set — the admin page has NO password protection!");
+    }
+
+    const app = express();
+    app.use(express.urlencoded({ extended: true }));
+    app.use(requireAdminAuth);
+
+    // Plain health check, for UptimeRobot etc, so the free plan doesn't sleep
+    app.get("/health", (req, res) => {
+        const connected = [...activeSockets.values()].filter((s) => s.user).length;
+        res.json({ status: "ok", total: activeSockets.size, connected });
+    });
+
+    app.get("/", async (req, res) => {
+        const rows = await listNumbers();
+        res.send(renderPage({ rows }));
+    });
+
+    app.post("/numbers", async (req, res) => {
+        const rawNumber = req.body.number;
+        const email = (req.body.email || "").trim() || null;
+
+        let number;
+        try {
+            number = formatPhoneNumber(rawNumber);
+        } catch (err) {
+            const rows = await listNumbers();
+            return res.send(renderPage({ rows, error: err.message }));
+        }
+
+        if (activeSockets.has(number)) {
+            const rows = await listNumbers();
+            return res.send(renderPage({ rows, error: `${number} is already active.` }));
+        }
+
+        try {
+            await addNumberToDb(number, email);
+            if (email) numberToEmail.set(number, email);
+
+            if (await isRegistered(number)) {
+                await startBot(number);
+                const rows = await listNumbers();
+                return res.send(renderPage({ rows, message: `${number} already had a session. Reconnecting...` }));
+            }
+
+            await clearSession(number); // clear any leftover partial data from a previous failed attempt
+            const codePromise = waitForPairingCode(number);
+            await startBot(number, { pairing: true });
+            const code = await codePromise;
+
+            const rows = await listNumbers();
+            return res.send(
+                renderPage({
+                    rows,
+                    message: `Pairing code for ${number}: <b>${code}</b> — open WhatsApp → Linked Devices → Link with phone number, and enter this code. It expires in a minute, so do this now.`
+                })
+            );
+        } catch (err) {
+            const rows = await listNumbers();
+            return res.send(renderPage({ rows, error: `Failed to add ${number}: ${err.message}` }));
+        }
+    });
+
+    app.post("/numbers/:number/delete", async (req, res) => {
+        const { number } = req.params;
+
+        const sock = activeSockets.get(number);
+        if (sock) {
+            try {
+                sock.ev.removeAllListeners("connection.update");
+                sock.end(undefined);
+            } catch { }
+            activeSockets.delete(number);
+        }
+
+        await removeNumberFromDb(number);
+        await clearSession(number);
+        numberToEmail.delete(number);
+
+        res.redirect("/");
+    });
+
+    const port = process.env.PORT || 3000;
+    app.listen(port, () => console.log(`🌐 Admin page running on port ${port}`));
 };
 
 const main = async () => {
     console.log("🚀 WhatsApp multi-user bot starting...");
-    startHealthServer();
 
     const client = new MongoClient(MONGODB_URI);
     await client.connect();
     authCol = client.db("whatsapp").collection("auth");
+    numbersCol = client.db("whatsapp").collection("numbers");
     await authCol.createIndex({ number: 1 });
     console.log("🗄️ MongoDB connected.");
 
-    const numbers = loadNumbers();
-    console.log(`📋 Found ${numbers.length} number(s) in numbers.json.`);
+    startServer();
+
+    const numbers = await listNumbers();
+    console.log(`📋 Found ${numbers.length} number(s) already added.`);
 
     for (const { number, email } of numbers) {
         if (email) numberToEmail.set(number, email);
-        else console.warn(`⚠️ ${number}: no email set, will use EMAIL_TO (default) instead.`);
 
         try {
             if (await isRegistered(number)) {
                 console.log(`♻️ ${number}: existing session found. Connecting...`);
                 await startBot(number);
             } else {
-                console.log(`🆕 ${number}: new number. Requesting a pairing code...`);
+                console.log(`🆕 ${number}: no completed session yet. Requesting a pairing code...`);
                 await clearSession(number);
                 await startBot(number, { pairing: true });
             }
