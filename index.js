@@ -236,7 +236,11 @@ const startBot = async (number, { pairing = false } = {}) => {
             reconnectAttempts.delete(number);
             pairingAttempts.delete(number);
             console.log(`✅ ${number} connected successfully!`);
-            await sock.sendPresenceUpdate("unavailable");
+            try {
+                await sock.sendPresenceUpdate("unavailable");
+            } catch (error) {
+                console.log(`❌ Failed to send presence update.`);
+            }
         }
 
         if (connection === "close") {
